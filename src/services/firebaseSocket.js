@@ -1,4 +1,4 @@
-import { getRoomDoc, patchRoomDoc } from './firebaseApi.js';
+import { getRoomDoc, patchRoomDoc, subscribeRoomDoc } from './firebaseApi.js';
 import {
    applyTurnTimeout,
    buildStateForSession,
@@ -16,7 +16,7 @@ import {
    startGame
 } from './unoState.js';
 
-const POLL_MS = 1200;
+const TIMEOUT_CHECK_MS = 1000;
 const MAX_RETRIES = 8;
 const MAX_PLAYERS = 10;
 
@@ -64,7 +64,9 @@ export class FirebaseSocket {
       this.role = null;
       this.lastUpdateTime = null;
       this.pollTimer = null;
-      this.pollBusy = false;
+      this.unsubscribe = null;
+      this.cachedDoc = null;
+      this.mutateQueue = Promise.resolve();
       this.lastEventIds = {
          reaction: 0,
          uno: 0,
@@ -219,17 +221,28 @@ export class FirebaseSocket {
 
    startPolling() {
       this.stopPolling();
+      this.cachedDoc = null;
+      const roomId = this.roomId;
+      this.unsubscribe = subscribeRoomDoc(
+         roomId,
+         (doc) => this.handleDoc(doc),
+         (result) => this.emitLocal('error:msg', { message: formatFirestoreError(result, 'Ulanish xatosi.') })
+      );
       this.pollTimer = setInterval(() => {
-         this.pollRoom().catch(() => {});
-      }, POLL_MS);
-      this.pollRoom().catch(() => {});
+         this.checkTurnTimeout().catch(() => {});
+      }, TIMEOUT_CHECK_MS);
    }
 
    stopPolling() {
+      if (this.unsubscribe) {
+         this.unsubscribe();
+         this.unsubscribe = null;
+      }
       if (this.pollTimer) {
          clearInterval(this.pollTimer);
          this.pollTimer = null;
       }
+      this.cachedDoc = null;
    }
 
    processState(state) {
@@ -269,11 +282,18 @@ export class FirebaseSocket {
       }
    }
 
-   async mutateRoom(mutator, options = {}) {
+   mutateRoom(mutator, options = {}) {
+      const run = this.mutateQueue.then(() => this.runMutation(mutator, options));
+      this.mutateQueue = run.catch(() => {});
+      return run;
+   }
+
+   async runMutation(mutator, options) {
       if (!this.roomId) return { ok: false, error: 'Room missing' };
 
       for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
-         const doc = await this.readRoomDoc(this.roomId);
+         const useCache = attempt === 0 && !!this.cachedDoc;
+         const doc = useCache ? this.cachedDoc : await this.readRoomDoc(this.roomId);
          if (doc.notFound) {
             this.emitLocal('room:closed');
             return { ok: false, notFound: true };
@@ -301,52 +321,68 @@ export class FirebaseSocket {
          }
 
          incVersion(state);
+         const nextToken = String(state.version);
+
+         // Optimistic: show the move instantly, confirm with the server after.
+         this.cachedDoc = { ok: true, state, updateTime: nextToken };
+         this.lastUpdateTime = nextToken;
+         this.processState(state);
 
          const saved = await this.writeRoomDoc(this.roomId, state, { updateTime: doc.updateTime });
-         if (saved.conflict) continue;
+         if (saved.conflict) {
+            this.cachedDoc = null;
+            continue;
+         }
          if (!saved.ok) {
             this.emitLocal('error:msg', { message: formatFirestoreError(saved, 'Saqlashda xatolik.') });
+            await this.resyncFromServer();
             return { ok: false, error: 'write_failed' };
          }
-
-         this.lastUpdateTime = saved.updateTime || null;
-         this.processState(state);
          return { ok: true, state };
       }
 
       this.emitLocal('error:msg', { message: 'Konflikt ko\'p bo\'ldi, qayta urinib ko\'ring.' });
+      await this.resyncFromServer();
       return { ok: false, error: 'conflict' };
    }
 
-   async pollRoom() {
-      if (!this.roomId || this.pollBusy) return;
-      this.pollBusy = true;
-      try {
-         const doc = await this.readRoomDoc(this.roomId);
-         if (doc.notFound) {
-            this.emitLocal('room:closed');
-            this.stopPolling();
-            return;
-         }
-         if (!doc.ok) return;
+   async resyncFromServer() {
+      if (!this.roomId) return;
+      this.cachedDoc = null;
+      this.lastUpdateTime = null;
+      const doc = await this.readRoomDoc(this.roomId);
+      if (doc.ok) this.handleDoc(doc);
+   }
 
-         const timeoutDraft = cloneState(doc.state);
-         if (this.sessionToken && this.sessionToken === timeoutDraft.adminSessionToken && applyTurnTimeout(timeoutDraft)) {
-            incVersion(timeoutDraft);
-            const timeoutSave = await this.writeRoomDoc(this.roomId, timeoutDraft, { updateTime: doc.updateTime });
-            if (timeoutSave.ok) {
-               this.lastUpdateTime = timeoutSave.updateTime || null;
-               this.processState(timeoutDraft);
-               return;
-            }
-         }
-
-         if (doc.updateTime === this.lastUpdateTime) return;
-         this.lastUpdateTime = doc.updateTime || null;
-         this.processState(doc.state);
-      } finally {
-         this.pollBusy = false;
+   handleDoc(doc) {
+      if (doc.notFound) {
+         this.emitLocal('room:closed');
+         this.stopPolling();
+         return;
       }
+      if (!doc.ok) return;
+
+      const cachedVersion = this.cachedDoc?.state?.version ?? -1;
+      if ((doc.state.version ?? 0) < cachedVersion) return; // stale snapshot behind optimistic state
+
+      this.cachedDoc = doc;
+      if (doc.updateTime === this.lastUpdateTime) return;
+      this.lastUpdateTime = doc.updateTime || null;
+      this.processState(doc.state);
+   }
+
+   async checkTurnTimeout() {
+      const doc = this.cachedDoc;
+      if (!doc?.ok || !this.sessionToken || this.sessionToken !== doc.state.adminSessionToken) return;
+
+      const draft = cloneState(doc.state);
+      if (!applyTurnTimeout(draft)) return;
+      incVersion(draft);
+      this.cachedDoc = { ok: true, state: draft, updateTime: String(draft.version) };
+      this.lastUpdateTime = String(draft.version);
+      this.processState(draft);
+      const saved = await this.writeRoomDoc(this.roomId, draft, { updateTime: doc.updateTime });
+      if (!saved.ok) await this.resyncFromServer();
    }
 
    async createRoom(payload) {
